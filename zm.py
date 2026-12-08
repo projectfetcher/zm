@@ -26,16 +26,6 @@ from bs4 import BeautifulSoup
 
 # --- Internal bot auth header (added for Cloudflare Bot Fight Mode allowlist) ---
 INTERNAL_BOT_KEY = os.environ.get("INTERNAL_BOT_KEY", "")
-if INTERNAL_BOT_KEY:
-    _wp_host_hint = os.environ.get("WP_BASE_URL", "").split("//")[-1].split("/")[0]
-    _orig_session_request = requests.Session.request
-    def _internal_auth_patched_request(self, method, url, *args, **kwargs):
-        if not _wp_host_hint or _wp_host_hint in str(url):
-            headers = dict(kwargs.get("headers") or {})
-            headers.setdefault("X-Internal-Auth", INTERNAL_BOT_KEY)
-            kwargs["headers"] = headers
-        return _orig_session_request(self, method, url, *args, **kwargs)
-    requests.Session.request = _internal_auth_patched_request
 
 logging.basicConfig(
     level=logging.INFO,
@@ -970,6 +960,8 @@ class Paraphraser:
 class WordPressClient:
     def __init__(self):
         base = get_secret("WP_BASE_URL", required=True).rstrip("/")
+        if not base.endswith("/wp-json/wp/v2"):
+            base += "/wp-json/wp/v2"
         self.base = base
         self.jobs_url = f"{base}/job-listings"
         self.company_url = f"{base}/companies"
@@ -982,7 +974,10 @@ class WordPressClient:
 
     def _headers(self):
         token = base64.b64encode(f"{self.user}:{self.app_pw}".encode()).decode()
-        return {"Authorization": f"Basic {token}", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+        headers = {"Authorization": f"Basic {token}", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+        if INTERNAL_BOT_KEY:
+            headers["X-Internal-Auth"] = INTERNAL_BOT_KEY
+        return headers
 
     @staticmethod
     def _slug(name: str, limit: int = 80) -> str:
@@ -1003,7 +998,7 @@ class WordPressClient:
             h["Content-Disposition"] = f"attachment; filename={fname}"
             h["Content-Type"] = img.headers.get("content-type", "image/jpeg")
             r = requests.post(self.media_url, headers=h, data=img.content,
-                              auth=(self.user, self.app_pw), timeout=30, verify=self.verify)
+                              auth=(self.user, self.app_pw), timeout=30, verify=self.verify, allow_redirects=False)
             r.raise_for_status()
             return r.json().get("id")
         except Exception as e:
@@ -1017,7 +1012,7 @@ class WordPressClient:
         slug = self._slug(name)
         try:
             r = requests.get(f"{taxonomy_url}?slug={slug}", headers=self._headers(),
-                             timeout=10, verify=self.verify)
+                             timeout=10, verify=self.verify, allow_redirects=False)
             terms = r.json()
             if isinstance(terms, list) and terms:
                 return terms[0]["id"]
@@ -1026,7 +1021,7 @@ class WordPressClient:
         try:
             r = requests.post(taxonomy_url, json={"name": name, "slug": slug},
                               headers=self._headers(), auth=(self.user, self.app_pw),
-                              timeout=10, verify=self.verify)
+                              timeout=10, verify=self.verify, allow_redirects=False)
             return r.json().get("id")
         except Exception as e:
             logger.error("Term create '%s': %s", name, e)
@@ -1039,7 +1034,7 @@ class WordPressClient:
         slug = self._slug(name)
         try:
             r = requests.get(f"{self.company_url}?slug={slug}", headers=self._headers(),
-                             timeout=10, verify=self.verify)
+                             timeout=10, verify=self.verify, allow_redirects=False)
             posts = r.json()
             if isinstance(posts, list) and posts:
                 logger.info("Company exists: %s", name)
@@ -1063,7 +1058,7 @@ class WordPressClient:
         }
         try:
             r = requests.post(self.company_url, json=payload, headers=self._headers(),
-                              auth=(self.user, self.app_pw), timeout=20, verify=self.verify)
+                              auth=(self.user, self.app_pw), timeout=20, verify=self.verify, allow_redirects=False)
             r.raise_for_status()
             post = r.json()
             logger.info("Company posted: %s -> ID %s", name, post.get("id"))
@@ -1086,7 +1081,7 @@ class WordPressClient:
 
         slug = self._slug(title)
         try:
-            r = requests.get(f"{self.jobs_url}?slug={slug}", headers=h, timeout=10, verify=self.verify)
+            r = requests.get(f"{self.jobs_url}?slug={slug}", headers=h, timeout=10, verify=self.verify, allow_redirects=False)
             posts = r.json()
             if isinstance(posts, list) and posts:
                 logger.info("Job already on WP: %s", title)
@@ -1130,7 +1125,7 @@ class WordPressClient:
         for attempt in range(3):
             try:
                 r = requests.post(self.jobs_url, json=payload, headers=h,
-                                  auth=(self.user, self.app_pw), timeout=25, verify=self.verify)
+                                  auth=(self.user, self.app_pw), timeout=25, verify=self.verify, allow_redirects=False)
                 r.raise_for_status()
                 post = r.json()
                 logger.info("Job posted: '%s' -> WP ID %s", title, post.get("id"))
@@ -1963,6 +1958,10 @@ def main():
     ap.add_argument("--verbose",       action="store_true",
                     help="enable DEBUG-level logging")
     args = ap.parse_args()
+    if not os.path.exists(OUTPUT_CSV):
+        with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as output:
+            csv.writer(output).writerow(APPSCRIPT_COLUMNS)
+
 
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
