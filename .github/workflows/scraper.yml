@@ -4,6 +4,14 @@ on:
   schedule:
     - cron: '58 4,16 * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/scraper.yml
+
+concurrency:
+  group: zambia-job-publication
+  cancel-in-progress: false
 
 jobs:
   run-jobs:
@@ -34,8 +42,20 @@ jobs:
         run: |
           python -c "import nltk; nltk.download('punkt_tab', quiet=True); nltk.download('averaged_perceptron_tagger', quiet=True)"
 
+      - name: Restore publication tracker
+        uses: actions/cache@v4
+        with:
+          path: processed_zambia.csv
+          key: jobs-tracker-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jobs-tracker-
+
       - name: Run job script
-        run: python zm.py
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python zm.py --limit 5 --no-paraphrase
+          else
+            python zm.py
+          fi
 
       - name: Upload tracker CSV
         if: always()
@@ -44,5 +64,5 @@ jobs:
           name: processed-jobs-tracker
           path: |
             scraped_zambia.csv
-            kenya_processed_job_ids.csv
+            processed_zambia.csv
           retention-days: 30
