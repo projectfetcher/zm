@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: '58 4,16 * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/scraper.yml
 
 concurrency:
   group: zambia-job-publication
@@ -42,11 +46,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: processed_zambia.csv
-          key: jobs-tracker-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: jobs-tracker-
+          key: jobs-tracker-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jobs-tracker-v2-
 
       - name: Run job script
-        run: python zm.py
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python zm.py --sources gozambiajobs --limit 5 --no-paraphrase
+          else
+            python zm.py
+          fi
 
       - name: Upload tracker CSV
         if: always()
