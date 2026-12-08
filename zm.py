@@ -94,6 +94,20 @@ DEFAULT_LIMIT = 10
 # ════════════════════════════════════════════════════════════════════════════
 # Secrets
 # ════════════════════════════════════════════════════════════════════════════
+
+
+def application_markup(value):
+    from html import escape
+
+    value = str(value or "").strip()
+    if re.fullmatch(r"[\w.+%\-]+@[\w.\-]+\.[A-Za-z]{2,}", value):
+        target, label = f"mailto:{value}", "Email your application"
+    elif re.fullmatch(r"https?://[^\s/]+(?:/[^\s]*)?", value):
+        target, label = value, "Open the application page"
+    else:
+        return ""
+    return f'<p><strong>How to apply</strong><br><a href="{escape(target, quote=True)}">{label}</a></p>'
+
 def get_secret(name: str, default: str | None = None, required: bool = False) -> str:
     val = os.environ.get(name, default)
     if required and not val:
@@ -1094,7 +1108,7 @@ class WordPressClient:
         type_id = self.get_or_create_term(f"{self.base}/job_listing_type",
                                           job_type.replace("-", " ").title())
         payload = {
-            "title": title, "content": description, "status": "publish",
+            "title": title, "content": description + application_markup(application), "status": "publish",
             "featured_media": att or 0,
             "meta": {
                 "_job_title": title,
