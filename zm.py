@@ -1088,27 +1088,39 @@ class WordPressClient:
         application = sanitize_text(rec.get("Application", ""), is_url=True)
         deadline = sanitize_text(rec.get("Deadline", "")) or sanitize_text(rec.get("Estimated Deadline", ""))
 
-        is_email = bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", application))
-        is_url_val = bool(re.match(r"^https?://\S+$", application))
-        if not (is_email or is_url_val):
-            application = ""
+        source = sanitize_text(rec.get("Job URL", ""), is_url=True)
+        if not source or not application_markup(application):
+            return None, None
 
-        slug = self._slug(title)
+        original_title = str(rec.get("Job Title") or title)
+        source_id = hashlib.sha256(source.encode()).hexdigest()[:16]
+        slug = f"{self._slug(original_title, 64) or 'job'}-{source_id}"
+        request_args = dict(headers=h, timeout=10, verify=self.verify, allow_redirects=False)
         try:
-            r = requests.get(f"{self.jobs_url}?slug={slug}", headers=h, timeout=10, verify=self.verify, allow_redirects=False)
-            posts = r.json()
-            if isinstance(posts, list) and posts:
-                logger.info("Job already on WP: %s", title)
-                return posts[0]["id"], posts[0].get("link")
-        except Exception:
-            pass
+            existing = requests.get(self.jobs_url, params={"slug": slug}, **request_args)
+            existing.raise_for_status()
+            for post in existing.json():
+                if post.get("status") == "publish" and post.get("slug") == slug:
+                    return post["id"], post.get("link")
+
+            legacy = requests.get(
+                self.jobs_url, params={"search": original_title, "per_page": 30}, **request_args,
+            )
+            legacy.raise_for_status()
+            for post in legacy.json():
+                previous_source = (post.get("meta") or {}).get("_job_source_url") or ""
+                if post.get("status") == "publish" and previous_source.rstrip("/") == source.rstrip("/"):
+                    return post["id"], post.get("link")
+        except (requests.RequestException, AttributeError, TypeError, ValueError) as error:
+            logger.error("Could not verify existing postings for %s: %s", title, error)
+            return None, None
 
         att = self.upload_logo(rec.get("Company Logo", ""))
         region_id = self.get_or_create_term(f"{self.base}/job_listing_region", location)
         type_id = self.get_or_create_term(f"{self.base}/job_listing_type",
                                           job_type.replace("-", " ").title())
         payload = {
-            "title": title, "content": description + application_markup(application), "status": "publish",
+            "title": title, "slug": slug, "content": description + application_markup(application), "status": "publish",
             "featured_media": att or 0,
             "meta": {
                 "_job_title": title,
@@ -1142,6 +1154,8 @@ class WordPressClient:
                                   auth=(self.user, self.app_pw), timeout=25, verify=self.verify, allow_redirects=False)
                 r.raise_for_status()
                 post = r.json()
+                if post.get("status") != "publish" or not post.get("id"):
+                    raise ValueError("WordPress did not confirm publication")
                 logger.info("Job posted: '%s' -> WP ID %s", title, post.get("id"))
                 return post.get("id"), post.get("link")
             except Exception as e:
