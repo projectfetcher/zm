@@ -1192,38 +1192,38 @@ def _tracker_write(rows: list[dict]):
             w.writerow({c: row.get(c, "") for c in _TRACKER_COLUMNS})
 
 
+def tracker_blocks(row: dict) -> bool:
+    # An interrupted read or failed WP request does not establish publication.
+    # Intentional skips remain terminal for that URL, not for other employers.
+    status, _, reason = (row.get("Status") or "").partition("|")
+    return status == "posted" or (status == "failed" and
+        reason.split("|", 1)[0] in {"duplicate", "no application route", "expired"})
+
+
 def tracker_load() -> tuple[set, set]:
-    rows = _tracker_rows()
+    rows = [row for row in _tracker_rows() if tracker_blocks(row)]
     ids = {(r.get("Job ID") or "") for r in rows}
     urls = {(r.get("Job URL") or "") for r in rows}
     return ids, urls
 
 
 def tracker_load_fingerprints() -> tuple[set, list[dict]]:
-    """
-    Returns:
-      - exact_fps: set of exact fingerprint strings already seen (any source,
-        any prior run), for O(1) exact-match lookup.
-      - fuzzy_index: list of {fingerprint, title, company, source} dicts for
-        records that were actually posted/read (not failed/skipped), used for
-        a fuzzy similarity pass to catch near-duplicate titles across sites.
-    """
+    """Only confirmed publications can block another source across runs."""
     rows = _tracker_rows()
     exact_fps: set = set()
     fuzzy_index: list[dict] = []
     for r in rows:
         fp = (r.get("Fingerprint") or "").strip()
         status = (r.get("Status") or "").split("|")[0]
-        if not fp:
+        if not fp or status != "posted":
             continue
         exact_fps.add(fp)
-        if status in ("read", "posted"):
-            fuzzy_index.append({
-                "fingerprint": fp,
-                "title": r.get("Job Title", ""),
-                "company": r.get("Company Name", ""),
-                "source": r.get("Source", ""),
-            })
+        fuzzy_index.append({
+            "fingerprint": fp,
+            "title": r.get("Job Title", ""),
+            "company": r.get("Company Name", ""),
+            "source": r.get("Source", ""),
+        })
     return exact_fps, fuzzy_index
 
 
@@ -1881,6 +1881,7 @@ class GoZambiaJobs(BaseScraper):
             "Job Description": description,
             "Application":     application,
             "Date Posted":     (job.get("posted_at") or "")[:10],
+            "Deadline":        str(job.get("expires_at") or job.get("deadline") or "")[:10],
             "Salary Range":    salary,
         }
 
@@ -2045,7 +2046,14 @@ def main():
             company = rec.get("Company Name", "")
             fp      = make_fingerprint(title, company)
 
-            tracker_mark_read(jid, source_key, rec.get("Job URL", ""), title, company, fingerprint=fp)
+            end = rec.get("Deadline") or rec.get("Estimated Deadline") or ""
+            if end and end < datetime.now().date().isoformat():
+                logger.info("[%s] Expired listing skipped: %s", source_key, title)
+                if not args.dry_run:
+                    tracker_mark_failed(jid, "expired")
+                continue
+            if not args.dry_run:
+                tracker_mark_read(jid, source_key, rec.get("Job URL", ""), title, company, fingerprint=fp)
             stats["scraped"] += 1
 
             logger.info(
@@ -2081,18 +2089,11 @@ def main():
                     "[%s] Duplicate job skipped — '%s' @ '%s' — %s",
                     source_key, title, company, dup_reason,
                 )
-                tracker_mark_failed(jid, f"duplicate|{dup_reason}"[:120])
+                if not args.dry_run:
+                    tracker_mark_failed(jid, f"duplicate|{dup_reason}"[:120])
                 stats.setdefault("skipped_duplicate", 0)
                 stats["skipped_duplicate"] += 1
                 continue
-
-            # Record this fingerprint immediately so later jobs in the SAME
-            # run (including from other sources processed afterwards) also
-            # see it, not just fingerprints loaded from prior runs.
-            seen_fingerprints.add(fp)
-            fingerprint_index.append({
-                "fingerprint": fp, "title": title, "company": company, "source": source_key,
-            })
 
             # ── Enrichment ───────────────────────────────────────────────────
             if _needs_enrichment(rec):
@@ -2112,7 +2113,8 @@ def main():
                     "[%s] No valid application route found — skipping '%s'",
                     source_key, title,
                 )
-                tracker_mark_failed(jid, "no application route")
+                if not args.dry_run:
+                    tracker_mark_failed(jid, "no application route")
                 stats["skipped_no_app"] += 1
                 _append_csv(rec)
                 continue
@@ -2147,6 +2149,11 @@ def main():
                 wp_id, wp_url = wp.save_job(rec, out_title, out_desc)
                 if wp_id:
                     tracker_mark_posted(jid, wp_id, wp_url)
+                    seen_fingerprints.add(fp)
+                    fingerprint_index.append({
+                        "fingerprint": fp, "title": title,
+                        "company": company, "source": source_key,
+                    })
                     stats["posted"] += 1
                     logger.info("[%s] Posted: WP ID %s  %s", source_key, wp_id, wp_url)
                 else:
